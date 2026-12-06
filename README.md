@@ -105,7 +105,6 @@ Steps outside CDK:
 │   ├── glue/               # Glue job scripts (placeholders)
 │   ├── lambda/             # Lambda function source code
 │   └── stacks/             # Stack definitions
-├── tests/unit/             # Unit tests (pytest + CDK assertions)
 ├── requirements.txt        # CDK runtime dependencies
 └── requirements-dev.txt    # Test dependencies
 ```
@@ -158,8 +157,8 @@ CDK deploys the stacks in dependency order: `DataStack` and `NetworkStack` first
 
 ## Tests
 
+There are no tests yet. Once there are, run them from the repository root:
+
 ```bash
 pytest
 ```
-
-> **Note:** [tests/unit/test_media_company_aws_infra_stack.py](tests/unit/test_media_company_aws_infra_stack.py) is still the CDK template example and imports a module (`infra.stack`) that no longer exists. Replace it with tests for the current stacks.

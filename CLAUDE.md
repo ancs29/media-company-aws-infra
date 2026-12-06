@@ -57,6 +57,6 @@ Tests (from repo root): `pytest`, single test: `pytest tests/unit/<file>.py::<te
 
 ## Current state
 
-- [tests/unit/test_media_company_aws_infra_stack.py](tests/unit/test_media_company_aws_infra_stack.py) is leftover CDK template boilerplate importing a non-existent `infra.stack` module, so `pytest` fails at collection. New tests should use `aws_cdk.assertions.Template.from_stack` against the real stacks.
+- There are no tests yet (the CDK template boilerplate was removed). New tests should go in `tests/unit/` and use `aws_cdk.assertions.Template.from_stack` against the real stacks.
 - The unsubscribe Lambda handler and the Glue job scripts are placeholders.
 - Without AWS credentials, `cdk synth` reports an error for `NetworkStack`'s availability-zone lookup but still writes templates using dummy AZs.
