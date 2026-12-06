@@ -41,4 +41,25 @@ class NetworkStack(Stack):
             private_dns_enabled=True
         )
 
+        # MWAA runs Airflow's containers in an AWS-owned account but attaches them to the
+        # isolated subnets, so every AWS call they make leaves from there and, with no NAT,
+        # needs an endpoint. MWAA creates endpoints only for its own metadata database and
+        # web server. These cover the rest: the MWAA control plane (Airflow), the Celery
+        # task queue (SQS), logs and metrics (CloudWatch) and SQS encryption (KMS). The DAGs
+        # bucket is reached through the S3 gateway endpoint and Glue through the endpoint above.
+        for construct_id, service in [
+            ("AirflowApiEndpoint", ec2.InterfaceVpcEndpointAwsService.AIRFLOW_API),
+            ("AirflowEnvEndpoint", ec2.InterfaceVpcEndpointAwsService.AIRFLOW_ENV),
+            ("AirflowOpsEndpoint", ec2.InterfaceVpcEndpointAwsService.AIRFLOW_OPS),
+            ("SqsEndpoint", ec2.InterfaceVpcEndpointAwsService.SQS),
+            ("LogsEndpoint", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS),
+            ("MonitoringEndpoint", ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_MONITORING),
+            ("KmsEndpoint", ec2.InterfaceVpcEndpointAwsService.KMS)
+        ]:
+            self.vpc.add_interface_endpoint(construct_id,
+                service=service,
+                subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_ISOLATED),
+                private_dns_enabled=True
+            )
+
         self.vpc.add_flow_log("FlowLog")

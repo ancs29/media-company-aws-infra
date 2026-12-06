@@ -1,10 +1,10 @@
 # Media Company AWS Infrastructure
 
-AWS CDK (Python) app that provisions the data platform for a media company: a medallion-style data lake (landing → bronze → silver → gold), the networking it runs in, Glue processing jobs, a private Redshift Serverless warehouse, and a streaming pipeline for subscriber "unsubscribe" events.
+AWS CDK (Python) app that provisions the data platform for a media company: a medallion-style data lake (landing → bronze → silver → gold), the networking it runs in, Glue processing jobs orchestrated by managed Airflow (MWAA), a private Redshift Serverless warehouse, and a streaming pipeline for subscriber "unsubscribe" events.
 
 ## Architecture
 
-The app deploys six stacks, defined in [infra/stacks/](infra/stacks/) and wired together in [infra/app.py](infra/app.py).
+The app deploys seven stacks, defined in [infra/stacks/](infra/stacks/) and wired together in [infra/app.py](infra/app.py).
 
 ### `DataStack` — [data_stack.py](infra/stacks/data_stack.py)
 
@@ -30,6 +30,7 @@ The app deploys six stacks, defined in [infra/stacks/](infra/stacks/) and wired 
 - An S3 gateway endpoint, so isolated subnets can still reach S3.
 - A Glue interface endpoint (private DNS) in the isolated subnets, so Glue jobs there can reach the Glue API and Data Catalog.
 - A Lake Formation interface endpoint (private DNS) in the isolated subnets, so Glue jobs there can get Lake Formation's S3 credentials for governed tables.
+- Interface endpoints (private DNS) in the isolated subnets for MWAA, which has no NAT there: `airflow.api`, `airflow.env`, `airflow.ops` (MWAA control plane), `sqs` (Celery task queue), `logs` and `monitoring` (CloudWatch), `kms` (queue encryption).
 - VPC flow logs.
 
 ### `StreamingStack` — [streaming_stack.py](infra/stacks/streaming_stack.py)
@@ -63,6 +64,15 @@ Depends on `DataStack` (landing and scripts buckets, Glue databases) and `Networ
 - One explicit IAM role per job, passed with `without_policy_updates()`.
 - Coarse Lake Formation grants per job on the databases its flow uses: `DESCRIBE` on the database and, on all its tables, `SELECT` to read or `ALL` to write. Lake Formation hands out the S3 credentials, including deletes for writers, so jobs can overwrite partitions idempotently and expire old snapshots. The roles have no S3 access to the lake buckets; `validate` reads landing through IAM.
 - Tables are Iceberg and are created outside the jobs: with no `glue:CreateTable` or `glue:DeleteTable` in IAM, no job can create or drop a table.
+
+### `OrchestrationStack` — [orchestration_stack.py](infra/stacks/orchestration_stack.py)
+
+Depends on `NetworkStack` (the VPC) and `ProcessingStack` (the Glue jobs).
+
+- **MWAA environment** (Airflow 3.0.6, `mw1.micro`) in two isolated subnets, with a private-only web server. MWAA creates the endpoints for its own metadata database and web server; `NetworkStack` has the ones for the AWS services Airflow calls.
+- **`DagsS3` bucket** (versioned, public access blocked, as MWAA requires). DAGs are deployed under `dags/` from [infra/dags/](infra/dags/) (placeholder), the same way as the Glue scripts.
+- **Security group** with the self-referencing all-traffic rule MWAA requires.
+- **IAM**: an explicit execution role with AWS's minimum MWAA permissions, scoped to this environment and bucket, plus starting and following runs of the five Glue jobs. No Lake Formation grants: Airflow never touches the lake's data. An explicit role for the DAG deployment helper, passed with `without_policy_updates()`.
 
 ### `ConsumerStack` — [consumer_stack.py](infra/stacks/consumer_stack.py)
 
@@ -99,9 +109,10 @@ Steps outside CDK:
 ```
 .
 ├── infra/
-│   ├── app.py              # CDK entry point: builds the six stacks
+│   ├── app.py              # CDK entry point: builds the seven stacks
 │   ├── cdk.json            # CDK config (run cdk commands from this folder)
 │   ├── config.py           # Per-environment account/region settings
+│   ├── dags/               # Airflow DAGs (placeholder)
 │   ├── glue/               # Glue job scripts (placeholders)
 │   ├── lambda/             # Lambda function source code
 │   └── stacks/             # Stack definitions
@@ -149,11 +160,15 @@ cdk deploy --all -c env=dev  # deploy all stacks
 cdk destroy --all -c env=dev # tear down
 ```
 
-CDK deploys the stacks in dependency order: `DataStack` and `NetworkStack` first, then `StreamingStack`, `ProcessingStack` and `ConsumerStack`, and `BIStack` last.
+CDK deploys the stacks in dependency order: `DataStack` and `NetworkStack` first, then `StreamingStack`, `ProcessingStack` and `ConsumerStack`, and `BIStack` and `OrchestrationStack` last.
 
 `cdk synth` ends with "Synthesis finished with errors", but still writes every template. Both errors are expected:
 - **No AWS credentials**: `NetworkStack` can't look up the account's availability zones, so it uses dummy AZs.
 - **`CloudFormation-Validate::F3006`**: CDK's bundled list of resource types per region doesn't include `AWS::Redshift::RedshiftIdcApplication` (`ConsumerStack`) or `AWS::Redshift::QEV2IdcApplication` (`BIStack`) for eu-west-1. This is an offline check, not a check against AWS. These resource types are newer and the list may be behind. Since the project is never deployed, the error is left in place rather than acknowledged in code.
+
+## Type checking
+
+Lines that pass an IAM principal (`iam.ServicePrincipal(...)`) end with `# pyright: ignore[reportArgumentType]`. This is a false positive, not a bug in the code: CDK is written in TypeScript and its Python bindings are generated from it (jsii). In the generated Python, `ServicePrincipal.add_to_principal_policy` names its parameter `_statement` while the `IPrincipal` interface names it `statement`, so Pyright decides a `ServicePrincipal` is not an `IPrincipal`. The code runs and synthesizes correctly.
 
 ## Tests
 

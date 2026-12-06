@@ -5,6 +5,7 @@ from stacks.network_stack import NetworkStack
 from stacks.streaming_stack import StreamingStack
 from stacks.processing_stack import ProcessingStack
 from stacks.consumer_stack import ConsumerStack
+from stacks.orchestration_stack import OrchestrationStack
 from stacks.bi_stack import BIStack
 
 from config import ENVS
@@ -47,6 +48,14 @@ consumer_stack = ConsumerStack(
     app, "ConsumerStack",
     config=config,
     vpc=network_stack.vpc,
+    env=env
+)
+
+orchestration_stack = OrchestrationStack(
+    app, "OrchestrationStack",
+    config=config,
+    vpc=network_stack.vpc,
+    jobs=processing_stack.jobs,
     env=env
 )
 

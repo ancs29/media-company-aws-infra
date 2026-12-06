@@ -214,18 +214,21 @@ class ProcessingStack(Stack):
         isolated = ec2.SubnetType.PRIVATE_ISOLATED
         egress = ec2.SubnetType.PRIVATE_WITH_EGRESS
 
-        # Imaginary APIs (via NAT) -> bronze tables. Calling the API needs no IAM.
-        job("ValidateApiJob", "validate_api", egress_connection, egress,
-            writes=(bronze_database,))
-        # Raw (zipped) dumps in landing, unzipped in memory -> bronze tables
-        job("ValidateJob", "validate", isolated_connection, isolated,
-            writes=(bronze_database,), file_access=tuple(read_files(landing)))
-        # Bronze tables -> silver tables
-        job("CleanJob", "clean", isolated_connection, isolated,
-            reads=(bronze_database,), writes=(silver_database,))
-        # Silver tables -> gold tables
-        job("CurateJob", "curate", isolated_connection, isolated,
-            reads=(silver_database,), writes=(gold_database,))
-        # Gold tables -> aggregated gold tables (writing covers reading gold)
-        job("AggregateJob", "aggregate", isolated_connection, isolated,
-            writes=(gold_database,))
+        # Exposed so OrchestrationStack can let Airflow run them
+        self.jobs = [
+            # Imaginary APIs (via NAT) -> bronze tables. Calling the API needs no IAM.
+            job("ValidateApiJob", "validate_api", egress_connection, egress,
+                writes=(bronze_database,)),
+            # Raw (zipped) dumps in landing, unzipped in memory -> bronze tables
+            job("ValidateJob", "validate", isolated_connection, isolated,
+                writes=(bronze_database,), file_access=tuple(read_files(landing))),
+            # Bronze tables -> silver tables
+            job("CleanJob", "clean", isolated_connection, isolated,
+                reads=(bronze_database,), writes=(silver_database,)),
+            # Silver tables -> gold tables
+            job("CurateJob", "curate", isolated_connection, isolated,
+                reads=(silver_database,), writes=(gold_database,)),
+            # Gold tables -> aggregated gold tables (writing covers reading gold)
+            job("AggregateJob", "aggregate", isolated_connection, isolated,
+                writes=(gold_database,))
+        ]
