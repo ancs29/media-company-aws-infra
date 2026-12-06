@@ -33,4 +33,12 @@ class NetworkStack(Stack):
             private_dns_enabled=True
         )
 
+        # Glue jobs in isolated subnets get the S3 credentials for Lake Formation-governed
+        # tables from the Lake Formation API, which they reach through this endpoint
+        self.vpc.add_interface_endpoint("LakeFormationEndpoint",
+            service=ec2.InterfaceVpcEndpointAwsService.LAKE_FORMATION,
+            subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_ISOLATED),
+            private_dns_enabled=True
+        )
+
         self.vpc.add_flow_log("FlowLog")

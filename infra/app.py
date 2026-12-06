@@ -5,6 +5,7 @@ from stacks.network_stack import NetworkStack
 from stacks.streaming_stack import StreamingStack
 from stacks.processing_stack import ProcessingStack
 from stacks.consumer_stack import ConsumerStack
+from stacks.bi_stack import BIStack
 
 from config import ENVS
 
@@ -36,9 +37,9 @@ processing_stack = ProcessingStack(
     vpc=network_stack.vpc,
     scripts=data_stack.scripts_s3,
     landing=data_stack.landing_s3,
-    bronze=data_stack.bronze_s3,
-    silver=data_stack.silver_s3,
-    gold=data_stack.gold_s3,
+    bronze_database=data_stack.bronze_database,
+    silver_database=data_stack.silver_database,
+    gold_database=data_stack.gold_database,
     env=env
 )
 
@@ -46,7 +47,15 @@ consumer_stack = ConsumerStack(
     app, "ConsumerStack",
     config=config,
     vpc=network_stack.vpc,
-    gold=data_stack.gold_s3,
+    env=env
+)
+
+bi_stack = BIStack(
+    app, "BIStack",
+    config=config,
+    gold_database=data_stack.gold_database,
+    workgroup=consumer_stack.workgroup,
+    redshift_idc_application=consumer_stack.idc_application,
     env=env
 )
 

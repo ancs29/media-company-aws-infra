@@ -4,7 +4,7 @@ AWS CDK (Python) app that provisions the data platform for a media company: a me
 
 ## Architecture
 
-The app deploys five stacks, defined in [infra/stacks/](infra/stacks/) and wired together in [infra/app.py](infra/app.py).
+The app deploys six stacks, defined in [infra/stacks/](infra/stacks/) and wired together in [infra/app.py](infra/app.py).
 
 ### `DataStack` — [data_stack.py](infra/stacks/data_stack.py)
 
@@ -15,6 +15,11 @@ The app deploys five stacks, defined in [infra/stacks/](infra/stacks/) and wired
 | `ScriptsS3` bucket | Glue job scripts, deployed from [infra/glue/](infra/glue/) (placeholders) |
 | Glue databases `bronze`, `silver`, `gold` | Data catalog databases, one per lake layer |
 
+**Lake Formation** governs bronze, silver and gold. Landing holds raw files, not tables, so it stays on plain IAM.
+- The CDK deploy role is added as a Lake Formation admin, so CloudFormation can create grants in this and later stacks. Full table access is enabled, so Glue Spark jobs can read and write whole tables with Lake Formation credentials.
+- Each layer's bucket is registered without hybrid access mode, with its own role (`BronzeLocationRole`, `SilverLocationRole`, `GoldLocationRole`) allowed to list, read, write and delete in that bucket only. Lake Formation narrows the credentials it hands out to what each principal was granted.
+- Tables in the three databases are created without the `IAMAllowedPrincipals` grant, so only Lake Formation grants give access to them.
+
 ### `NetworkStack` — [network_stack.py](infra/stacks/network_stack.py)
 
 - VPC `10.0.0.0/16` across up to 3 AZs, with a `/24` subnet per AZ for each tier:
@@ -24,6 +29,7 @@ The app deploys five stacks, defined in [infra/stacks/](infra/stacks/) and wired
 - A single NAT gateway, which saves cost but is not fault tolerant across AZs.
 - An S3 gateway endpoint, so isolated subnets can still reach S3.
 - A Glue interface endpoint (private DNS) in the isolated subnets, so Glue jobs there can reach the Glue API and Data Catalog.
+- A Lake Formation interface endpoint (private DNS) in the isolated subnets, so Glue jobs there can get Lake Formation's S3 credentials for governed tables.
 - VPC flow logs.
 
 ### `StreamingStack` — [streaming_stack.py](infra/stacks/streaming_stack.py)
@@ -42,7 +48,7 @@ Firehose (UnsubscribeStream) ──▶ UnsubscribeS3 ──(Object Created)─�
 
 ### `ProcessingStack` — [processing_stack.py](infra/stacks/processing_stack.py)
 
-Depends on `DataStack` (lake and scripts buckets) and `NetworkStack` (the VPC).
+Depends on `DataStack` (landing and scripts buckets, Glue databases) and `NetworkStack` (the VPC).
 
 | Job | Glue connection | Flow |
 | --- | --- | --- |
@@ -54,22 +60,46 @@ Depends on `DataStack` (lake and scripts buckets) and `NetworkStack` (the VPC).
 
 - All five are PySpark ETL jobs (Glue 6.0) running placeholder scripts.
 - Two `NETWORK` Glue connections share one security group with the self-referencing all-TCP rule Spark needs.
-- One explicit IAM role per job, passed with `without_policy_updates()`, with access only to the buckets and Glue databases its flow needs (Iceberg tables, no table creation or deletion).
+- One explicit IAM role per job, passed with `without_policy_updates()`.
+- Coarse Lake Formation grants per job on the databases its flow uses: `DESCRIBE` on the database and, on all its tables, `SELECT` to read or `ALL` to write. Lake Formation hands out the S3 credentials, including deletes for writers, so jobs can overwrite partitions idempotently and expire old snapshots. The roles have no S3 access to the lake buckets; `validate` reads landing through IAM.
+- Tables are Iceberg and are created outside the jobs: with no `glue:CreateTable` or `glue:DeleteTable` in IAM, no job can create or drop a table.
 
 ### `ConsumerStack` — [consumer_stack.py](infra/stacks/consumer_stack.py)
 
-Depends on `DataStack` (gold bucket) and `NetworkStack` (the VPC).
+Depends on `NetworkStack` (the VPC).
 
 - Redshift Serverless namespace and workgroup, private (`publicly_accessible=False`) in the isolated subnets, with enhanced VPC routing.
 - Admin password managed by Redshift in Secrets Manager.
-- Gold is queried in place with Redshift Spectrum through an associated IAM role with read-only access to the gold bucket and gold Glue database.
+- A Redshift Identity Center application, attached to the namespace, with its Lake Formation query integration enabled: analysts query as their Identity Center user (trusted identity propagation), and Lake Formation decides what of gold they see. Redshift prefixes their groups with `AWSIDC:`.
+- `RedshiftIdcRole`, used by Redshift only to read the Identity Center instance and applications. No IAM role gives access to gold: gold is queried in place, with no COPY, through Lake Formation's grants.
+
+### `BIStack` — [bi_stack.py](infra/stacks/bi_stack.py)
+
+Depends on `DataStack` (gold database) and `ConsumerStack` (Redshift workgroup and Identity Center application).
+
+```
+analyst ─▶ Identity Center group bi-eu ─▶ access portal ─▶ Query Editor v2
+        ─▶ Redshift (as the analyst) ─▶ Lake Formation ─▶ gold (grants to bi-eu)
+```
+
+- **Identity Center**:
+  - per region (US, EU, APAC): a group, assigned to the account (with the permission set below) and to the Redshift application. Group membership is managed in Identity Center;
+  - a Query Editor v2 Identity Center application;
+  - one permission set for all analysts that only opens Query Editor v2 and connects to the workgroup. It gives no data access.
+  - The instance ARN and identity store ID in [config.py](infra/config.py) are placeholders.
+- **Lake Formation grants** (Lake Formation itself is set up in `DataStack`): each region's group gets `DESCRIBE` on the gold database and `SELECT` on all its tables. There are no tables yet, so there are no regional row rules.
+
+Steps outside CDK:
+1. **Connect Lake Formation to Identity Center** (`CreateLakeFormationIdentityCenterConfiguration`; no CloudFormation resource). Assumed done.
+2. **Once gold tables exist**, create a data cell filter per region and table (`AWS::LakeFormation::DataCellsFilter`) that keeps that region's rows, and replace each group's `SELECT` on all tables with `SELECT` on its filters.
+3. **In Redshift (SQL)**: create a role per group (`CREATE ROLE "AWSIDC:<group name>"`), create one external schema over the gold database with no IAM role (`CREATE EXTERNAL SCHEMA gold FROM DATA CATALOG DATABASE '<gold database>'`), and grant `USAGE` on it to the three roles.
 
 ## Project layout
 
 ```
 .
 ├── infra/
-│   ├── app.py              # CDK entry point: builds the five stacks
+│   ├── app.py              # CDK entry point: builds the six stacks
 │   ├── cdk.json            # CDK config (run cdk commands from this folder)
 │   ├── config.py           # Per-environment account/region settings
 │   ├── glue/               # Glue job scripts (placeholders)
@@ -120,7 +150,11 @@ cdk deploy --all -c env=dev  # deploy all stacks
 cdk destroy --all -c env=dev # tear down
 ```
 
-CDK deploys the stacks in dependency order: `DataStack` and `NetworkStack` first, then `StreamingStack`, `ProcessingStack` and `ConsumerStack`.
+CDK deploys the stacks in dependency order: `DataStack` and `NetworkStack` first, then `StreamingStack`, `ProcessingStack` and `ConsumerStack`, and `BIStack` last.
+
+`cdk synth` ends with "Synthesis finished with errors", but still writes every template. Both errors are expected:
+- **No AWS credentials**: `NetworkStack` can't look up the account's availability zones, so it uses dummy AZs.
+- **`CloudFormation-Validate::F3006`**: CDK's bundled list of resource types per region doesn't include `AWS::Redshift::RedshiftIdcApplication` (`ConsumerStack`) or `AWS::Redshift::QEV2IdcApplication` (`BIStack`) for eu-west-1. This is an offline check, not a check against AWS. These resource types are newer and the list may be behind. Since the project is never deployed, the error is left in place rather than acknowledged in code.
 
 ## Tests
 

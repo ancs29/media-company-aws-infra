@@ -4,6 +4,7 @@ from aws_cdk import (
     aws_ec2 as ec2,
     aws_glue as glue,
     aws_iam as iam,
+    aws_lakeformation as lakeformation,
     aws_s3 as s3
 )
 from constructs import Construct
@@ -18,9 +19,9 @@ class ProcessingStack(Stack):
         vpc: ec2.IVpc,
         scripts: s3.IBucket,
         landing: s3.IBucket,
-        bronze: s3.IBucket,
-        silver: s3.IBucket,
-        gold: s3.IBucket,
+        bronze_database: glue.Database,
+        silver_database: glue.Database,
+        gold_database: glue.Database,
         **kwargs
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -40,48 +41,76 @@ class ProcessingStack(Stack):
         isolated_connection = connection("IsolatedConnection", ec2.SubnetType.PRIVATE_ISOLATED)
         egress_connection = connection("EgressConnection", ec2.SubnetType.PRIVATE_WITH_EGRESS)
 
-        # --- IAM: one explicit role per job --------------------------------------------
+        # --- IAM and Lake Formation: one explicit role per job -------------------------
         # Every permission each job has is listed below. Roles are passed to the jobs with
         # without_policy_updates(), so CDK cannot add anything on top (e.g. its automatic
         # script-read grant, which is why script access is written out here instead).
-        # Tables are Iceberg, read and committed through the Glue Data Catalog. They are
-        # created outside these jobs, so no role can create or delete tables, and with no
-        # s3:DeleteObject the jobs cannot expire snapshots or remove old files.
+        #
+        # Tables are Iceberg, in the Lake Formation-governed bronze/silver/gold databases
+        # (DataStack). Jobs get coarse (whole-table) Lake Formation grants on every table of
+        # a database: SELECT to read, ALL to write (Glue Spark jobs need ALL to write or
+        # delete data). Lake Formation hands out the S3 credentials for those tables, so the
+        # roles have no S3 access to those buckets. Write credentials include deletes, so
+        # jobs can overwrite partitions idempotently and expire old snapshots. Glue checks
+        # IAM as well as Lake Formation on catalog calls: tables are created outside these
+        # jobs, so with no glue:CreateTable or glue:DeleteTable no job can create or drop one.
 
-        def glue_catalog(layer: str) -> list[str]:
+        def glue_catalog(database: glue.Database) -> list[str]:
             # Glue checks the catalog, database and table ARNs on every table call
-            database = config.resource_name(layer, sep="_")  # must match DataStack
             return [
                 self.format_arn(service="glue", resource="catalog"),
-                self.format_arn(service="glue", resource="database", resource_name=database),
-                self.format_arn(service="glue", resource="table", resource_name=f"{database}/*")
+                database.database_arn,
+                self.format_arn(service="glue", resource="table", resource_name=f"{database.database_name}/*")
             ]
 
         def read_files(bucket: s3.IBucket) -> list[iam.PolicyStatement]:
-            # Raw objects, not tables: listing is needed to find the dumps under a prefix
+            # Raw objects, not tables, so plain IAM: listing finds the dumps under a prefix
             return [
                 iam.PolicyStatement(actions=["s3:ListBucket"], resources=[bucket.bucket_arn]),
                 iam.PolicyStatement(actions=["s3:GetObject"], resources=[bucket.arn_for_objects("*")])
             ]
 
-        def read_tables(bucket: s3.IBucket, layer: str) -> list[iam.PolicyStatement]:
-            # Iceberg reads exact file paths from its metadata, so no listing is needed
-            return [
-                iam.PolicyStatement(actions=["glue:GetDatabase", "glue:GetTable"], resources=glue_catalog(layer)),
-                iam.PolicyStatement(actions=["s3:GetObject"], resources=[bucket.arn_for_objects("*")])
-            ]
+        def read_tables(database: glue.Database) -> iam.PolicyStatement:
+            return iam.PolicyStatement(actions=["glue:GetDatabase", "glue:GetTable"], resources=glue_catalog(database))
 
-        def write_tables(bucket: s3.IBucket, layer: str) -> list[iam.PolicyStatement]:
-            # A commit writes new data and metadata files, reads the current metadata,
-            # then points the Glue table at the new metadata.json (UpdateTable). IAM cannot
-            # tell a commit apart from a schema change: both are UpdateTable.
-            return [
-                iam.PolicyStatement(
-                    actions=["glue:GetDatabase", "glue:GetTable", "glue:UpdateTable"],
-                    resources=glue_catalog(layer)
+        def write_tables(database: glue.Database) -> iam.PolicyStatement:
+            # An Iceberg commit points the Glue table at its new metadata.json (UpdateTable).
+            # IAM cannot tell a commit apart from a schema change: both are UpdateTable.
+            return iam.PolicyStatement(
+                actions=["glue:GetDatabase", "glue:GetTable", "glue:UpdateTable"],
+                resources=glue_catalog(database)
+            )
+
+        def lake_formation_grants(construct_id: str, role: iam.Role, database: glue.Database, table_permissions: list[str]) -> None:
+            principal = lakeformation.CfnPrincipalPermissions.DataLakePrincipalProperty(
+                data_lake_principal_identifier=role.role_arn
+            )
+            lakeformation.CfnPrincipalPermissions(
+                self, f"{construct_id}{database.node.id}Grant",
+                principal=principal,
+                resource=lakeformation.CfnPrincipalPermissions.ResourceProperty(
+                    database=lakeformation.CfnPrincipalPermissions.DatabaseResourceProperty(
+                        catalog_id=self.account,
+                        name=database.database_name
+                    )
                 ),
-                iam.PolicyStatement(actions=["s3:GetObject", "s3:PutObject"], resources=[bucket.arn_for_objects("*")])
-            ]
+                permissions=["DESCRIBE"],
+                permissions_with_grant_option=[]
+            )
+            # Every table in the database, current and future
+            lakeformation.CfnPrincipalPermissions(
+                self, f"{construct_id}{database.node.id}TablesGrant",
+                principal=principal,
+                resource=lakeformation.CfnPrincipalPermissions.ResourceProperty(
+                    table=lakeformation.CfnPrincipalPermissions.TableResourceProperty(
+                        catalog_id=self.account,
+                        database_name=database.database_name,
+                        table_wildcard={}
+                    )
+                ),
+                permissions=table_permissions,
+                permissions_with_grant_option=[]
+            )
 
         def job_runtime(name: str, connection: glue.Connection, subnet_type: ec2.SubnetType) -> list[iam.PolicyStatement]:
             # What every job needs to start and run, regardless of the data it touches
@@ -149,8 +178,17 @@ class ProcessingStack(Stack):
         def job(
             construct_id: str, name: str,
             connection: glue.Connection, subnet_type: ec2.SubnetType,
-            data_access: list[iam.PolicyStatement]
+            reads: tuple[glue.Database, ...] = (),
+            writes: tuple[glue.Database, ...] = (),
+            file_access: tuple[iam.PolicyStatement, ...] = ()
         ) -> glue.PySparkEtlJob:
+            data_access = [
+                *file_access,
+                *[read_tables(database) for database in reads],
+                *[write_tables(database) for database in writes],
+                # Temporary S3 credentials for the granted tables (no resource-level support)
+                iam.PolicyStatement(actions=["lakeformation:GetDataAccess"], resources=["*"])
+            ]
             role = iam.Role(
                 self, f"{construct_id}Role",
                 assumed_by=iam.ServicePrincipal("glue.amazonaws.com"), # pyright: ignore[reportArgumentType]
@@ -159,6 +197,11 @@ class ProcessingStack(Stack):
                     "DataAccess": iam.PolicyDocument(statements=data_access)
                 }
             )
+            for database in reads:
+                lake_formation_grants(construct_id, role, database, ["SELECT"])
+            for database in writes:
+                lake_formation_grants(construct_id, role, database, ["ALL"])
+
             return glue.PySparkEtlJob(
                 self, construct_id,
                 job_name=config.resource_name(name),
@@ -173,16 +216,16 @@ class ProcessingStack(Stack):
 
         # Imaginary APIs (via NAT) -> bronze tables. Calling the API needs no IAM.
         job("ValidateApiJob", "validate_api", egress_connection, egress,
-            write_tables(bronze, "bronze"))
+            writes=(bronze_database,))
         # Raw (zipped) dumps in landing, unzipped in memory -> bronze tables
         job("ValidateJob", "validate", isolated_connection, isolated,
-            read_files(landing) + write_tables(bronze, "bronze"))
+            writes=(bronze_database,), file_access=tuple(read_files(landing)))
         # Bronze tables -> silver tables
         job("CleanJob", "clean", isolated_connection, isolated,
-            read_tables(bronze, "bronze") + write_tables(silver, "silver"))
+            reads=(bronze_database,), writes=(silver_database,))
         # Silver tables -> gold tables
         job("CurateJob", "curate", isolated_connection, isolated,
-            read_tables(silver, "silver") + write_tables(gold, "gold"))
-        # Gold tables -> aggregated gold tables (write_tables covers reading gold)
+            reads=(silver_database,), writes=(gold_database,))
+        # Gold tables -> aggregated gold tables (writing covers reading gold)
         job("AggregateJob", "aggregate", isolated_connection, isolated,
-            write_tables(gold, "gold"))
+            writes=(gold_database,))

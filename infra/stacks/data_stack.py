@@ -1,10 +1,13 @@
 from aws_cdk import (
+    DefaultStackSynthesizer,
+    Fn,
     Stack,
     aws_iam as iam,
     aws_s3 as s3,
     aws_s3_assets as s3_assets,
     aws_s3_deployment as s3_deployment,
-    aws_glue as glue
+    aws_glue as glue,
+    aws_lakeformation as lakeformation
 )
 from constructs import Construct
 
@@ -61,18 +64,65 @@ class DataStack(Stack):
             role=scripts_deployment_role.without_policy_updates()
         )
 
-        self.bronze_database = glue.Database(
-            self, "BronzeDatabase",
-            database_name=config.resource_name("bronze", sep="_"),
-            location_uri=self.bronze_s3.s3_url_for_object()
+        # --- Lake Formation ---------------------------------------------------------------
+        # Bronze, silver and gold are governed by Lake Formation: their tables are reached
+        # only through Lake Formation grants (Glue jobs in ProcessingStack, BI analysts in
+        # BIStack). Landing holds raw files, not tables, so it stays on plain IAM.
+
+        # CloudFormation creates Lake Formation grants (here and in later stacks) with the
+        # CDK deploy (cfn-exec) role, and only Lake Formation admins can grant. APPEND keeps
+        # any existing admins. Full table access lets the Glue jobs (Spark) read and write
+        # whole tables with Lake Formation credentials.
+        synthesizer = self.synthesizer
+        assert isinstance(synthesizer, DefaultStackSynthesizer)
+        lakeformation.CfnDataLakeSettings(
+            self, "DataLakeSettings",
+            mutation_type="APPEND",
+            admins=[lakeformation.CfnDataLakeSettings.DataLakePrincipalProperty(
+                data_lake_principal_identifier=Fn.sub(synthesizer.cloud_formation_execution_role_arn)
+            )],
+            allow_full_table_external_data_access=True
         )
-        self.silver_database = glue.Database(
-            self, "SilverDatabase",
-            database_name=config.resource_name("silver", sep="_"),
-            location_uri=self.silver_s3.s3_url_for_object()
-        )
-        self.gold_database = glue.Database(
-            self, "GoldDatabase",
-            database_name=config.resource_name("gold", sep="_"),
-            location_uri=self.gold_s3.s3_url_for_object()
-        )
+
+        def governed_database(layer: str, bucket: s3.Bucket) -> glue.Database:
+            label = layer.capitalize()
+            database = glue.Database(
+                self, f"{label}Database",
+                database_name=config.resource_name(layer, sep="_"),
+                location_uri=bucket.s3_url_for_object()
+            )
+            # No IAMAllowedPrincipals grant on new tables, which would let plain IAM
+            # permissions bypass Lake Formation's grants
+            database.node.default_child.add_property_override( # pyright: ignore[reportOptionalMemberAccess, reportAttributeAccessIssue]
+                "DatabaseInput.CreateTableDefaultPermissions", []
+            )
+
+            # Lake Formation assumes this role to hand out temporary S3 credentials for the
+            # bucket, narrowed to what each principal was granted: read-only for SELECT,
+            # read/write/delete for ALL (the Glue jobs). Delete lets the jobs remove data
+            # files, e.g. expiring the snapshots left behind by idempotent partition overwrites.
+            location_role = iam.Role(
+                self, f"{label}LocationRole",
+                assumed_by=iam.ServicePrincipal("lakeformation.amazonaws.com"), # pyright: ignore[reportArgumentType]
+                inline_policies={f"ReadWrite{label}": iam.PolicyDocument(statements=[
+                    iam.PolicyStatement(actions=["s3:ListBucket"], resources=[bucket.bucket_arn]),
+                    iam.PolicyStatement(
+                        actions=["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                        resources=[bucket.arn_for_objects("*")]
+                    )
+                ])}
+            )
+
+            # Registration without hybrid access mode: access to the tables comes only from
+            # Lake Formation grants
+            lakeformation.CfnResource(
+                self, f"{label}Location",
+                resource_arn=bucket.bucket_arn,
+                use_service_linked_role=False,
+                role_arn=location_role.role_arn
+            )
+            return database
+
+        self.bronze_database = governed_database("bronze", self.bronze_s3)
+        self.silver_database = governed_database("silver", self.silver_s3)
+        self.gold_database = governed_database("gold", self.gold_s3)
